@@ -136,7 +136,7 @@ class PiCollection:
     def collect_snapshot(self, db, data):
         storage = self.storage_config(db)
         if storage["halted"]:
-            return
+            return 0
         configs = {r[0]: (json.loads(r[1]), json.loads(r[2])) for r in db.execute("SELECT * FROM pi_collection")}
         unified = db.execute("SELECT value FROM state WHERE key='unified_sampling'").fetchone()
         global_interval = json.loads(unified[0])["interval_seconds"] if unified else None
@@ -193,10 +193,14 @@ class PiCollection:
             if storage["mode"] == "stop" and count+len(pending) > limit:
                 storage["halted"] = True
                 db.execute("INSERT OR REPLACE INTO state VALUES ('pi_storage', ?)", (json.dumps(storage),))
-                return
+                return 0
+        # Count accepted rows only. Duplicate keys and tombstones can reject pending samples.
+        before = db.total_changes
         self.insert_samples(db, pending)
+        inserted = db.total_changes - before
         if limit and storage["mode"] == "wrap":
             # Only active Pi live records; archives, raw backups and recycle bin are retained.
             excess = db.execute("SELECT COUNT(*) FROM samples WHERE source='live'").fetchone()[0]-limit
             if excess > 0:
                 db.execute("DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples WHERE source='live' ORDER BY timestamp_utc, channel LIMIT ?)", (excess,))
+        return inserted

@@ -121,6 +121,18 @@ def writer_session():
         client.close()
 
 
+def stop_for_scan(expected_serial):
+    """Verify physical identity and active status without relying on archive metadata."""
+    with writer_session() as client:
+        system = client.transport.transact(client.host_address, 0, 1, b'', 2).payload
+        if len(system) < 29 or str(int.from_bytes(system[13:17], 'big')) != expected_serial:
+            raise HoboProtocolError('U30 changed before sensor scan')
+        status = client._oser(0x4F).payload
+        if not status or status[0] not in (1, 3, 5):
+            raise HoboProtocolError('U30 status changed before sensor scan')
+        client.stop_logging()
+
+
 def apply_deployment(directory, config, expected_serial, progress, expected_channels=None, expected_deployment=None,
                      allow_raw_recovery=False):
     from station import backup, read_header, read_memory, descriptor_channel, now

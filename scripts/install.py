@@ -120,12 +120,7 @@ def runtime_copy(source, destination):
 def initialize_data(directory, module_root):
     sys.path.insert(0, str(module_root / 'src'))
     from web_server import Store
-    store = Store(directory)
-    with store.connect() as db:
-        # Initial installation reads and records to Pi only. Clearing a native
-        # deployment must first be enabled explicitly by the station owner.
-        db.execute("INSERT OR IGNORE INTO state VALUES ('native_control', ?)",
-                   (json.dumps({'enabled': False, 'blocked': False, 'paused': False}),))
+    Store(directory)
 
 
 def preflight():
@@ -382,7 +377,7 @@ def install(args):
     print('Setup Wi-Fi: ' + config['setup_ssid'] + ' -> http://10.42.0.1:8080/')
     print('Read your initial private password: sudo cat /etc/u30-network/connection.txt')
     print('Verify installation: python3 /opt/hobo-u30/tools/doctor.py')
-    print('U30 deployments were not changed. Enable automatic sensor enrollment in the UI only when wanted.')
+    print('U30 deployments were not changed.')
     if previous.exists():
         print('Previous code (data is stored separately): ' + str(previous))
 

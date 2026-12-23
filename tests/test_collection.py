@@ -30,7 +30,7 @@ def config(**kw):
 
 
 def sample(store, second, value=1, deployment=1):
-    store.save_snapshot({"serial": "u30", "observed_utc": utc(BASE+second),
+    return store.save_snapshot({"serial": "u30", "observed_utc": utc(BASE+second),
         "archive": {"deployment": deployment, "launched_utc": utc(BASE), "channels": []},
         "sensors": [{"key": "PAR", "serial": "sensor", "measurement": "PAR", "units": "uE", "kind": "sensor",
                      "raw": value, "value": value, "quality": "ok"}]})
@@ -41,15 +41,31 @@ def readings(store, key="PAR"):
         return [dict(r) for r in db.execute("SELECT * FROM samples WHERE channel=? ORDER BY timestamp_utc", (key,))]
 
 
+def test_live_write_count_excludes_duplicates_disabled_channels_and_storage_stop(tmp_path):
+    store = store_at(tmp_path)
+    assert sample(store, 0) == 1
+    assert sample(store, 0) == 0
+    store.configure_collection(config(enabled=False), BASE)
+    assert sample(store, 10) == 0
+    store.configure_collection(config(statistics=[], interval=10), BASE)
+    store.configure_collection(dict(target='storage', max_rows=1, mode='stop'))
+    assert sample(store, 20) == 0
+    assert store.collection_status()['storage']['halted']
+    assert sample(store, 30) == 0
+    store.configure_collection(dict(target='storage', max_rows=1, mode='wrap', overwrite_confirmed=True))
+    assert sample(store, 40) == 1
+    assert len(readings(store)) == 1
+
+
 def test_statistics_population_and_reboot_persistence(tmp_path):
     store = store_at(tmp_path)
     store.configure_collection(config(), BASE)
-    sample(store, 0, 1)
-    sample(store, 2, 999)  # Too early: not a scheduled sample.
+    assert sample(store, 0, 1) == 0
+    assert sample(store, 2, 999) == 0  # Too early: not a scheduled sample.
     sample(store, 10, 2)
     store = Store(tmp_path)  # Persist the unfinished Welford accumulator.
     sample(store, 20, 3)
-    sample(store, 30, 100)
+    assert sample(store, 30, 100) == 4  # min, max, mean, stddev
     assert not readings(store)
     for name, expected in (("min", 1), ("max", 3), ("mean", 2), ("stddev", math.sqrt(2/3))):
         row = readings(store, "PAR:stat:"+name)[0]

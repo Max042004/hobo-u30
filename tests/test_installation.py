@@ -86,7 +86,7 @@ def fake_pi(tmp_path, monkeypatch):
     return tmp_path, args, calls
 
 
-def test_fresh_install_and_update_preserve_customer_data_credentials_and_policy(fake_pi, capsys):
+def test_fresh_install_and_update_preserve_customer_data_credentials(fake_pi, capsys):
     root, args, calls = fake_pi
     installer.install(args)
     config_path = root / 'etc/u30-network/config.json'
@@ -96,9 +96,7 @@ def test_fresh_install_and_update_preserve_customer_data_credentials_and_policy(
     assert config['setup_key'] not in capsys.readouterr().out
     assert (root / 'opt/hobo-u30/run_server.py').exists()
     with sqlite3.connect(root / 'var/lib/hobo-u30/station.sqlite3') as db:
-        policy = json.loads(db.execute("SELECT value FROM state WHERE key='native_control'").fetchone()[0])
-        assert policy['enabled'] is False
-        db.execute("UPDATE state SET value=? WHERE key='native_control'", (json.dumps({'enabled': True}),))
+        assert db.execute("SELECT value FROM state WHERE key='native_control'").fetchone() is None
         db.execute("INSERT INTO state VALUES ('customer-test-marker','retained')")
     # Treat a later customer-changed credential as the source of truth.
     config['setup_key'] = 'customer-password-kept'
@@ -109,7 +107,7 @@ def test_fresh_install_and_update_preserve_customer_data_credentials_and_policy(
     assert profile_path.read_bytes() == first_profile
     with sqlite3.connect(root / 'var/lib/hobo-u30/station.sqlite3') as db:
         assert db.execute("SELECT value FROM state WHERE key='customer-test-marker'").fetchone()[0] == 'retained'
-        assert json.loads(db.execute("SELECT value FROM state WHERE key='native_control'").fetchone()[0])['enabled']
+
     assert list((root / 'opt').glob('hobo-u30.previous-*'))
     assert not any('u30-weekly-reboot.service' in call and 'start' in call for call in calls)
     assert any(call[:3] == ('systemctl', 'enable', '--now') or call[:3] == ['systemctl', 'enable', '--now'] for call in calls)

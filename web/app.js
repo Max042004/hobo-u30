@@ -6,42 +6,100 @@ const num=value=>value==null||!Number.isFinite(value)?'—':new Intl.NumberForma
 const unit=value=>({'uE':'µmol/m²/s','*C':'°C'}[value]||value||'');
 let channels=[],backups=[],lastHistory='',metadataVersion='',historyRequest=0,appliedFilters=null,deletePlan=null,trashOffset=0;
 async function api(path,method='GET',body){const r=await fetch(path,{method,...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(path.startsWith('/api/data/')||path.startsWith('/api/studio/')?120000:30000)});const data=await r.json();if(!r.ok)throw new Error(data.error||`HTTP ${r.status}`);return data;}
-function notice(id,message){$(id).hidden=!message;$(id).textContent=message||'';}
+const local=(zh,en)=>window.U30I18n?.language()==='en'?en:zh;
+function notice(id,message){
+ const node=$(id);
+ node.hidden=!message;
+ if(node.textContent!==(message||''))node.textContent=message||'';
+}
+
+function piStatus(state,s,busy){
+ if(state.unreachable)return [local('Pi 離線','Pi offline'), 'offline'];
+ if(busy)return [local('Pi 暫停採集','Pi paused'), ''];
+ if(!s)return [state.usb_connected?local('讀值逾時','Stale readings'):local('未連接裝置','No device'), 'offline'];
+ if(state.pi_collection?.storage.halted)return [local('Pi 存檔已停止','Pi storage full'), 'offline'];
+ if(!s.sensors.length)return [local('等待感測器','No sensors'), 'offline'];
+ const channels=state.pi_collection?.channels||{};
+ if(s.sensors.every(c=>channels[c.key]?.config.enabled===false))return [local('Pi 存檔已關閉','Pi saving off'), 'offline'];
+ if(!s.sensors.some(c=>channels[c.key]?.config.enabled!==false&&c.quality==='ok'&&Number.isFinite(c.value)))return [local('無有效讀值','No valid readings'), 'offline'];
+ if(state.pi_rows_written>0)return [local('Pi 記錄中','Pi recording'), 'online'];
+ const accumulating=s.sensors.some(c=>{
+  const entry=channels[c.key];
+  return entry?.config.enabled&&entry.config.statistics.length&&entry.runtime.n>0&&entry.runtime.last_observed_utc===s.observed_utc;
+ });
+ return [accumulating?local('Pi 統計中','Pi aggregating'):local('Pi 等待存檔','Pi waiting'), ''];
+}
+
 function renderStatus(state){
- window.u30LastState=state;window.dispatchEvent(new CustomEvent('u30-status',{detail:state}));
- if(typeof renderAlarms==='function')renderAlarms(state);
- const s=state.snapshot,online=state.usb_connected&&!state.stale,paused=state.sync.running,waiting=state.waiting_for_query;
- renderSamplingState(state);
- $('connection').className='pill '+(paused?'':online?'online':'offline');$('connection').textContent=paused?'下載記憶體中':online?(waiting?'等待下次採集':'正在採集'):'USB 未連接';
- notice('error',state.error?`U30 讀取未成功：${state.error}。裝置接回後會自動重試。`:null);
- renderCollectionState(state);
- if(window.renderNativeControl)window.renderNativeControl(state);
- if(!s)return;
- $('identity').textContent=`${s.product}　/　S/N ${s.serial}　/　韌體 ${s.firmware}, ${s.hardware_firmware}`;
- $('last-update').textContent=date(state.last_success_utc||s.observed_utc);
- $('cadence').textContent=(window.U30I18n?.language()==='en'?`Acquisition interval ${state.interval_seconds} s · Next ${date(state.next_query_utc)} GMT+8`:`全站採集間隔 ${state.interval_seconds} 秒 · 下次 ${date(state.next_query_utc)} GMT+8`);
- $('battery').textContent=online?s.battery_percent:'—';$('battery-bar').style.width=(online?s.battery_percent:0)+'%';
- $('sensor-count').textContent=online?s.sensors.length:'—';$('sensor-note').textContent=paused?'記憶體下載中，暫停更新':online?`已辨識 ${s.sensor_slots.length} 個感測槽位`:'等待裝置重新連接';
- $('memory').textContent=num(s.archive.used_percent);$('memory-note').textContent=s.archive.metadata_valid===false?(window.U30I18n?.language()==='en'?'Memory information unavailable':'記憶體資訊無法確認'):s.archive.pointer_valid===false?`${window.U30I18n?.language()==='en'?'Unknown':'無法確認'} / ${s.archive.memory_bytes/1024} KB`:`${Math.round(s.archive.data_end/1024)} / ${s.archive.memory_bytes/1024} KB`;
- $('logging').textContent=({0:'已停止',1:'記錄中',3:'等待觸發',5:'等待啟動'}[s.status_code]||'未知');
- $('interval').textContent=`U30 記錄間隔 ${num(s.archive.logging_interval_seconds)} 秒`;
- notice('notice',s.archive.metadata_valid===false?(window.U30I18n?.language()==='en'?'U30 memory information is unavailable. Live readings continue with an unverified deployment; the next metadata refresh will retry automatically.':'U30 記憶體資訊讀取失敗，即時量測仍持續保存，部署暫標示為未確認；下次資訊更新會自動重試。'):s.archive.pointer_valid===false?(window.U30I18n?.language()==='en'?`U30 memory position is invalid. Live sensor collection and full raw backup are available; historical bounds are unverified. Native logging: ${s.logging?'running':'stopped'}.`:`U30 記憶體位置回應異常，即時採集與完整原始備份可運作；舊歷史範圍無法確認，可透過原始備份流程重新設定採集頻率。U30 原生記錄：${s.logging?'記錄中':'已停止'}。`):s.archive.memory_full?`U30 記憶體已滿${s.logging?'':'，已停止記錄'}。Pi 依下方各通道的排程與容量設定保存即時量測。`:null);
- $('reading-time').textContent=online?date(s.observed_utc):'目前未取得新讀值';
- renderSensors(s,online,paused,waiting);
+ window.u30LastState=state;
+ window.dispatchEvent(new CustomEvent('u30-status',{detail:state}));
+ const {snapshot,sync,deployment}=state;
+ const busy=sync.running||deployment?.running;
+ const online=!!snapshot&&state.usb_connected&&!state.stale;
+ // Cached snapshots survive disconnects and server restarts. Only show current readings.
+ const s=online&&!busy?snapshot:null;
+ const [connection,tone]=piStatus(state,s,busy);
+ $('connection').className='pill '+tone;
+ if($('connection').textContent!==connection)$('connection').textContent=connection;
+
+ notice('error',state.unreachable?local('無法連線至 Pi，正在重試。','Cannot reach the Pi. Retrying.'):state.error&&!busy?local('讀取失敗，將自動重試。','Read failed. Retrying. ')+state.error:null);
+ notice('storage-warning',state.pi_collection?.storage.halted?local('Pi 儲存已滿，已停止存檔。請調整儲存容量。','Pi storage full. Saving stopped. Check storage settings.'):null);
+ $('identity').textContent=s?'S/N '+s.serial:'';
+ $('battery').textContent=s?num(s.battery_percent)+'%':'—';
+ $('sensor-count').textContent=s?num(s.sensors.length):'—';
+ $('cadence').textContent=state.interval_seconds?num(state.interval_seconds)+local(' 秒',' s'):'—';
+ $('saved-rows').textContent=num(state.pi_collection?.storage.rows);
+ $('reading-time').textContent=s?local('更新於 ','Updated ')+date(s.observed_utc):'';
+
+ renderSensors(s,busy);
+ renderCollectionState(state,s);
+ window.renderScan?.(state,s,busy);
+ renderSamplingState(state,s);
+ $('sync').disabled=!!state.refresh?.pending||!s||s.archive.metadata_valid===false;
+ notice('sync-state',sync.running?backupProgress(sync):sync.error?'備份失敗：'+sync.error:sync.result?`下載完成，已保存 ${sync.result.bytes/1024} KB 原始檔案。${sync.result.decoded?'歷史讀值已匯入；相同資料不會重複新增。':sync.result.error||'請查看備份資訊。'}`:null);
+ if(!s){$('details').replaceChildren();return;}
  const fields={'記錄器序號':s.serial,'韌體版本':`${s.firmware}, ${s.hardware_firmware}`,'部署編號':s.archive.deployment??'—','上次啟動':date(s.archive.launched_utc),'首筆歷史時間':date(s.archive.first_sample_utc),'U30 記錄間隔':num(s.archive.logging_interval_seconds)+' 秒','覆寫次數':s.archive.wrap_count??'—','環狀記錄':s.archive.wrap_enabled==null?'—':s.archive.wrap_enabled?'啟用':'關閉','感測器位圖槽位':s.sensor_slots.join(', ')||'無','電池原始回應':s.battery_response_hex};
  $('details').innerHTML=Object.entries(fields).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
- const sync=state.sync;$('sync').disabled=sync.running;
- notice('sync-state',sync.running?backupProgress(sync):sync.error?'備份失敗：'+sync.error:sync.result?`下載完成，已保存 ${sync.result.bytes/1024} KB 原始檔案。${sync.result.decoded?'歷史讀值已匯入；相同資料不會重複新增。':sync.result.error||'請查看備份資訊。'}`:null);
- const version=(sync.result?.id||'')+s.sensors.map(c=>c.key).join(',');
+ const version=JSON.stringify([sync.result?.id,s.serial,s.archive.deployment,s.sensors.map(c=>[c.key,c.label])]);
  if(version!==metadataVersion){metadataVersion=version;loadMetadata();}
 }
 
-function renderSensors(s,online,paused,waiting=false){
- const english=window.U30I18n?.language()==='en',list=s.sensors,container=$('sensors');
- if(!online||paused||!list.length){container.dataset.structure='';container.innerHTML=`<div class="empty">${paused?'正在下載記憶體，即時量測暫停。下載結束後會自動恢復。':online?'目前沒有偵測到感測通道，請確認 Smart Sensor 的連接。':'等待 U30 連接後取得新讀值。'}</div>`;return;}
- const signature=JSON.stringify(list.map(c=>[c.key,c.label,c.measurement,c.model,c.serial,c.instrument,c.units]))+english;
- if(container.dataset.structure!==signature){container.dataset.structure=signature;container.innerHTML=list.map(c=>`<article class="sensor" data-sensor-key="${esc(c.key)}"><div class="sensor-top"><h3>${esc(c.label||c.measurement)}</h3><span class="pill"></span></div><div class="sensor-value"></div><div class="sensor-unit">${esc(unit(c.units))} · ${esc(c.measurement)}</div><div class="sensor-meta"><span>${esc(c.model)}<br>S/N ${esc(c.serial)}</span><span>${english?'Slot':'槽位'} ${esc(c.instrument)}<br><span class="sensor-raw"></span></span></div><button class="sensor-inspect quiet" data-inspect-channel="${esc(c.key)}">${english?'Explore channel':'查看此通道資料'} <span aria-hidden="true">↗</span></button></article>`).join('');}
- for(const c of list){const card=[...container.children].find(n=>n.dataset.sensorKey===c.key);card.querySelector('.sensor-value').textContent=num(c.value);const pill=card.querySelector('.pill');pill.className='pill '+(c.quality==='ok'?'online':'offline');pill.textContent=c.quality==='ok'?(waiting?(english?'Last reading':'上次讀值'):(english?'Connected':'已連接')):(english?'Invalid reading':'讀值異常');card.querySelector('.sensor-raw').textContent=(english?'Raw value ':'原始值 ')+(c.raw??'—');}
+const glyphs={
+ Current:'<path d="M14 2 4 14h7l-1 8 10-12h-7z"/>',
+ PAR:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+ Temperature:'<path d="M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0ZM12 9v9"/><circle cx="12" cy="18" r="1"/>',
+ RH:'<path d="M12 2C10 6 5 10 5 15a7 7 0 0 0 14 0c0-5-5-9-7-13ZM8.5 15a3.5 3.5 0 0 0 3.5 3.5"/>',
+ sensor:'<path d="M2 12h5l3-9 4 18 3-9h5"/>'
+};
+function renderSensors(s,busy){
+ const container=$('sensors'),list=s?.sensors||[];
+ $('sensor-info').hidden=!list.length;
+ if(!list.length){
+  container.dataset.structure='';
+  $('sensor-rows').replaceChildren();
+  const message=busy?local('作業完成後恢復讀值','Readings resume after this task'):s?local('未偵測到感測器，請檢查連接。','No sensors detected. Check the connections.'):local('等待 U30 讀值','Waiting for U30 readings');
+  if(container.textContent!==message)container.innerHTML=`<div class="empty">${message}</div>`;
+  return;
+ }
+ const signature=JSON.stringify(list.map(c=>[c.key,c.label,c.measurement,c.model,c.serial,c.instrument,c.units]))+local('zh','en');
+ if(container.dataset.structure!==signature){
+  container.dataset.structure=signature;
+  container.innerHTML=list.map(c=>{
+   const type=Object.hasOwn(glyphs,c.measurement)?c.measurement:'sensor';
+   const name=esc(c.label||c.measurement);
+   return `<button type="button" class="reading" data-type="${type}" data-inspect-channel="${esc(c.key)}" data-i18n-skip title="${local('查看通道圖表','View channel chart')} · ${esc(c.serial)}">
+    <span class="reading-head"><svg viewBox="0 0 24 24" aria-hidden="true">${glyphs[type]}</svg><strong>${name}</strong><span aria-hidden="true">↗</span></span>
+    <span class="reading-body"><b></b><small>${esc(unit(c.units))}</small></span><span class="quality"></span>
+   </button>`;
+  }).join('');
+  $('sensor-rows').innerHTML=list.map(c=>`<tr><td>${esc(c.label?c.label+' · '+c.measurement:c.measurement)}</td><td>${esc(c.model)}</td><td>${esc(c.serial)}</td><td>${esc(c.instrument)}</td><td></td></tr>`).join('');
+ }
+ list.forEach((c,i)=>{
+  const card=container.children[i],valid=c.quality==='ok'&&Number.isFinite(c.value);
+  card.querySelector('b').textContent=valid?num(c.value):'—';
+  card.querySelector('.quality').textContent=valid?'':local('讀值異常','Invalid reading');
+  $('sensor-rows').rows[i].lastElementChild.textContent=c.raw??'—';
+ });
 }
 
 async function loadMetadata(){
@@ -94,13 +152,35 @@ function draw(rows,channel){
  svg.addEventListener('keydown',event=>{if(event.key==='Escape'){pinned=false;hide();}else if((event.key==='Enter'||event.key===' ')&&event.target.dataset.point!=null){event.preventDefault();pinned=!pinned;if(pinned)reveal(Number(event.target.dataset.point));else hide();}});
 }
 $('filters').addEventListener('submit',e=>{e.preventDefault();loadHistory();});$('source').addEventListener('change',loadHistory);$('channel').addEventListener('change',loadHistory);
-document.querySelectorAll('[data-days]').forEach(button=>button.addEventListener('click',()=>{document.querySelectorAll('[data-days]').forEach(b=>b.classList.remove('active'));button.classList.add('active');const days=button.dataset.days;if(days==='all'){$('start').value='';$('end').value='';}else{const end=new Date(),start=new Date(end.getTime()-Number(days)*86400000);const local=d=>new Date(d.getTime()+8*3600000).toISOString().slice(0,19);$('start').value=local(start);$('end').value=local(end);}loadHistory();}));
-$('refresh').addEventListener('click',async()=>{try{await api('/api/refresh','POST');$('refresh').textContent='已排入讀取';setTimeout(()=>$('refresh').textContent='重新讀取',2000);}catch(e){notice('error',e.message);}});
+$('history-range').addEventListener('change',()=>{
+ const days=$('history-range').value;
+ if(days==='all'){
+  $('start').value=$('end').value='';
+ }else{
+  const end=new Date(),start=new Date(end.getTime()-Number(days)*86400000);
+  const taipeiInput=d=>new Date(d.getTime()+8*3600000).toISOString().slice(0,19);
+  $('start').value=taipeiInput(start);
+  $('end').value=taipeiInput(end);
+ }
+ loadHistory();
+});
+
 $('sync').addEventListener('click',async()=>{try{if($('readout-mode').value==='stop'){if(!$('readout-ack').checked||!$('readout-key').value)throw new Error('請先輸入 Pi 設定密碼並確認停止記錄');await api('/api/readout','POST',{mode:'stop',confirmed:true,setup_key:$('readout-key').value});}else await api('/api/sync','POST');$('sync').disabled=true;await tick();}catch(e){notice('sync-state',e.message);}finally{$('readout-key').value='';$('readout-ack').checked=false;}});
 let ticking=false;
-async function tick(){if(ticking)return;ticking=true;try{renderStatus(await api('/api/status'));if(new URLSearchParams(appliedFilters||'').get('source')==='live'&&Date.now()-lastHistory>5000&&!$('chart').closest('[hidden]')&&!$('chart').querySelector('.chart-tooltip:not([hidden])'))await loadHistory(false);}catch(e){$('connection').textContent='伺服器未連線';$('connection').className='pill offline';notice('error','無法連線至樹莓派：'+e.message);}finally{ticking=false;}}
+async function tick(){
+ if(ticking)return;
+ ticking=true;
+ try{
+  let state;
+  try{state=await api('/api/status');}
+  catch{state={unreachable:true,sync:{running:false}};}
+  renderStatus(state);
+  if(!state.unreachable&&new URLSearchParams(appliedFilters||'').get('source')==='live'&&Date.now()-lastHistory>5000&&!$('chart').closest('[hidden]')&&!$('chart').querySelector('.chart-tooltip:not([hidden])'))await loadHistory(false);
+ }finally{ticking=false;}
+}
+window.addEventListener('u30-language',()=>{if(window.u30LastState)renderStatus(window.u30LastState);});
 
-function configureValue(){const op=$('value-op').value;$('value-threshold').disabled=!op;$('value-threshold').required=!!op;$('value-max-label').hidden=op!=='between';$('value-max').required=op==='between';$('value-max').disabled=op!=='between';$('delete-scope').options[1].disabled=!!op;if(op)$('delete-scope').value='selected';}
+function configureValue(){const op=$('value-op').value;$('filter-summary').textContent=op?' •':'';$('value-threshold').disabled=!op;$('value-threshold').required=!!op;$('value-max-label').hidden=op!=='between';$('value-max').required=op==='between';$('value-max').disabled=op!=='between';$('delete-scope').options[1].disabled=!!op;if(op)$('delete-scope').value='selected';}
 $('value-op').addEventListener('change',configureValue);
 $('clear-value').addEventListener('click',()=>{$('value-op').value='';$('value-threshold').value='';$('value-max').value='';configureValue();loadHistory();});
 function filterObject(p){return Object.fromEntries([...p].map(([key,value])=>[key,[value]]));}
@@ -129,14 +209,28 @@ loadMetadata();tick();loadNetwork();setInterval(tick,1000);setInterval(loadNetwo
 
 $('trash-prev').addEventListener('click',()=>{trashOffset=Math.max(0,trashOffset-30);loadTrash();});
 $('trash-next').addEventListener('click',()=>{trashOffset+=30;loadTrash();});
-['start','end'].forEach(id=>$(id).addEventListener('input',()=>{document.querySelectorAll('[data-days]').forEach(b=>b.classList.toggle('active',b.dataset.days==='all'&&!$('start').value&&!$('end').value));}));
+['start','end'].forEach(id=>$(id).addEventListener('input',()=>{$('history-range').value=$('start').value||$('end').value?'custom':'all';}));
 
-let collectionState=null,collectionSignature='',u30DefaultsLoaded=false,u30Plan=null;
+let collectionState=null,collectionSignature='',defaultsFor=null,u30Plan=null;
 function formatQuality(value,names){if(value?.startsWith('statistics_n=')){const n=/statistics_n=(\d+)/.exec(value)?.[1],expected=/expected=(\d+)/.exec(value)?.[1];return `統計 ${n} / ${expected} 筆${n!==expected?'（有漏樣）':''}`;}return names[value?.split(';')[0]]||value;}
 function configureScheduleForm(prefix){const delayed=$(prefix+'-start').value==='delayed';$(prefix+'-date-label').hidden=!delayed;$(prefix+'-date').required=delayed;if(prefix==='collect'){const stats=[...document.querySelectorAll('[name="pi-stat"]:checked')].length>0;$('collect-aggregate-label').hidden=!stats;$('collect-aggregate').required=stats;$('statistics-help').hidden=!stats;}}
 function fillCollectionForm(){const entry=collectionState?.channels[$('collect-channel').value],c=entry?.config;$('collect-aggregate').value=c?.aggregate_count??(c?.statistics.length?Math.max(1,c.interval/c.sample_interval):1);$('collect-start').value=c?.start_mode??'immediate';$('collect-enabled').checked=c?.enabled??true;$('collect-date').value=c?.start_at?new Date(new Date(c.start_at).getTime()+28800000).toISOString().slice(0,19):'';document.querySelectorAll('[name="pi-stat"]').forEach(input=>input.checked=!!c?.statistics.includes(input.value));configureScheduleForm('collect');renderCollectionRuntime();}
 function renderCollectionRuntime(){const entry=collectionState?.channels[$('collect-channel').value],c=entry?.config,r=entry?.runtime;$('collect-button').disabled=!(c?.enabled&&c.start_mode==='button'&&r?.start==null);$('collect-runtime').textContent=!entry?'尚未另設排程，維持一般即時存檔':!c.enabled?'此通道已停用存檔':r.start==null?'等待網頁按鈕啟動':`開始：${date(new Date(r.start*1000).toISOString())}${r.n?' · 本視窗已取樣 '+r.n+' 筆':''}`;}
-function renderCollectionState(state){if(state.pi_collection){collectionState=state.pi_collection;const storage=collectionState.storage;$('storage-status').textContent=`已存 ${num(storage.rows)} 筆即時資料 · ${storage.max_rows?'上限 '+num(storage.max_rows)+' 筆':'未設筆數上限'} · ${storage.halted?'容量已滿，Pi 存檔停止；調整容量設定可恢復':storage.mode==='wrap'?'循環覆寫模式':'滿額停止模式'}`;renderCollectionRuntime();}const s=state.snapshot;if(s){const signature=s.sensors.map(c=>c.key).join('|');if(signature!==collectionSignature){collectionSignature=signature;const selected=$('collect-channel').value;$('collect-channel').innerHTML=s.sensors.map(c=>`<option value="${esc(c.key)}">${esc(c.label||c.measurement)} · ${esc(c.serial)} · ${esc(unit(c.units))}</option>`).join('');if(s.sensors.some(c=>c.key===selected))$('collect-channel').value=selected;fillCollectionForm();}if(!u30DefaultsLoaded&&s.archive.metadata_valid!==false){u30DefaultsLoaded=true;$('u30-name').value=s.name||'U30 Station';$('u30-interval').value=s.archive.logging_interval_seconds;$('u30-memory').value=s.archive.wrap_enabled?'wrap':'stop';configureScheduleForm('u30');}$('u30-current').textContent=s.archive.metadata_valid===false?(window.U30I18n?.language()==='en'?'Deployment information unavailable; live collection continues':'部署資訊尚未確認；Pi 即時採集持續中'):`目前全站：${state.interval_seconds} 秒 / ${s.archive.wrap_enabled?'循環':'滿額停止'} / 部署 ${s.archive.deployment}`;}$('u30-preview').disabled=!!state.deployment?.running||state.sync.running||state.snapshot?.archive.metadata_valid===false;if(state.deployment?.running||state.deployment?.error||state.deployment?.result)notice('u30-notice',state.deployment.phase+(state.deployment.error?'：'+state.deployment.error:''));}
+function renderCollectionState(state,s){
+ if(state.pi_collection){collectionState=state.pi_collection;const storage=collectionState.storage;$('storage-status').textContent=`已存 ${num(storage.rows)} 筆即時資料 · ${storage.max_rows?'上限 '+num(storage.max_rows)+' 筆':'未設筆數上限'} · ${storage.halted?'容量已滿，Pi 存檔停止；調整容量設定可恢復':storage.mode==='wrap'?'循環覆寫模式':'滿額停止模式'}`;renderCollectionRuntime();}
+ if(s){
+  const signature=JSON.stringify(s.sensors.map(c=>[c.key,c.label]));
+  if(signature!==collectionSignature){collectionSignature=signature;const selected=$('collect-channel').value;$('collect-channel').innerHTML=s.sensors.map(c=>`<option value="${esc(c.key)}">${esc(c.label||c.measurement)} · ${esc(c.serial)} · ${esc(unit(c.units))}</option>`).join('');if(s.sensors.some(c=>c.key===selected))$('collect-channel').value=selected;fillCollectionForm();}
+  const deployment=JSON.stringify([s.serial,s.archive.deployment,s.archive.launched_utc]);
+  if(defaultsFor!==deployment&&s.archive.metadata_valid!==false){
+   defaultsFor=deployment;
+   $('u30-name').value=s.name||'U30 Station';$('u30-interval').value=s.archive.logging_interval_seconds;$('u30-memory').value=s.archive.wrap_enabled?'wrap':'stop';configureScheduleForm('u30');
+  }
+ }
+ $('u30-current').textContent=!s||s.archive.metadata_valid===false?'':`${state.interval_seconds} ${local('秒','s')} · ${s.archive.wrap_enabled?local('循環','Wrap'):local('滿額停止','Stop when full')} · ${local('部署','Deployment')} ${s.archive.deployment}`;
+ $('u30-preview').disabled=!!state.refresh?.pending||!s||!state.device_state_fresh||s.archive.metadata_valid===false||!s.sensors.length;
+ if(state.deployment?.error||state.deployment?.result)notice('u30-notice',state.deployment.phase+(state.deployment.error?'：'+state.deployment.error:''));
+}
 async function loadCollection(){try{collectionState=await api('/api/collection');$('storage-limit').value=collectionState.storage.max_rows;$('storage-mode').value=collectionState.storage.mode;configureStorage();if(!$('collect-channel').options.length){const physical=(await api('/api/channels')).filter(c=>c.kind!=='statistic'&&c.kind!=='battery');if(!$('collect-channel').options.length)$('collect-channel').innerHTML=physical.map(c=>`<option value="${esc(c.key)}">${esc(c.label||c.measurement)} · ${esc(c.serial)}</option>`).join('');}fillCollectionForm();}catch(e){notice('collect-notice',e.message);}}
 function configureStorage(){const wrap=$('storage-mode').value==='wrap';$('storage-ack-label').hidden=!wrap;$('storage-ack').required=wrap;}
 $('storage-mode').addEventListener('change',configureStorage);
@@ -153,7 +247,7 @@ $('u30-form').addEventListener('submit',async e=>{
   const c=u30Plan.configuration,modes={immediate:'立即開始',aligned:'整點間隔開始',button:'U30 機身按鈕',delayed:'指定時間 '+date(c.start_at)};
   $('u30-summary').innerHTML=`<p><strong>U30 ${esc(u30Plan.serial)} · 原部署 ${esc(u30Plan.current_deployment)}</strong></p><p>${esc(c.name)} / 全站每 ${c.interval} 秒採集一次 / ${esc(modes[c.start_mode])}<br>${c.memory_mode==='wrap'?'循環覆寫':'滿了停止'} / U30、Pi 同步頻率<br>目前 ${u30Plan.channels.length} 個感測通道</p><p class="notice">${esc(u30Plan.warning)}<br>完整備份期間會暫停 Pi 即時讀值；備份不完整或核對失敗時，不會寫入裝置。</p>`;
   $('u30-apply').disabled=u30Plan.requires_stop_first;
-  if(u30Plan.requires_stop_first)$('u30-summary').innerHTML+='<p class="notice">目前 U30 正在記錄或等待啟動。請先取消此預覽，在下方選擇「停止記錄，再下載」，完成後重新預覽，以保留最後一筆舊部署資料。</p>';
+  if(u30Plan.requires_stop_first)$('u30-summary').innerHTML+='<p class="notice">目前 U30 正在記錄或等待啟動。請先取消此預覽，到「下載與備份」選擇「停止記錄，再下載」，完成後重新預覽，以保留最後一筆舊部署資料。</p>';
   $('u30-raw-ack-label').hidden=!u30Plan.raw_backup_required;
   $('u30-raw-ack').required=!!u30Plan.raw_backup_required;
   $('u30-raw-ack').checked=false;
@@ -167,12 +261,15 @@ $('u30-confirm').addEventListener('submit',async e=>{e.preventDefault();if(!u30P
 $('readout-mode').addEventListener('change',()=>{const stop=$('readout-mode').value==='stop';$('readout-key-label').hidden=!stop;$('readout-ack-label').hidden=!stop;});
 loadCollection();
 
-function renderSamplingState(state){
- const en=window.U30I18n?.language()==='en',s=state.sampling;
- $('sampling-status').textContent=en?`Acquisition interval: ${state.interval_seconds} seconds · Last successful read: ${date(state.last_success_utc)} · Next acquisition: ${date(state.next_query_utc)} GMT+8`:`採集間隔：${state.interval_seconds} 秒 · 上次成功讀取：${date(state.last_success_utc)} · 下次採集：${date(state.next_query_utc)} GMT+8`;
- const a=state.snapshot?.archive;
- const warning=!s?.configured?(en?'The existing U30 interval has not been confirmed. Refresh the device before applying unified settings.':'尚未確認既有 U30 間隔，請先重新讀取再套用全站設定。'):!s.matches_u30?(en?'The U30 settings do not match, or cannot be verified. Refresh and apply the unified settings before relying on this acquisition schedule.':'U30 設定不一致或無法確認；請重新讀取並套用全站設定後，再確認採集排程。'):state.snapshot&&!state.snapshot.logging?(en?'Native U30 logging is not running. Pi queries follow this interval, but U30 offline logging is not active.':'U30 本機尚未記錄。Pi 依此間隔查詢，但 U30 離線獨立記錄尚未啟動。'):null;
+function renderSamplingState(state,s){
+ const sampling=state.sampling;
+ $('sampling-status').textContent=s&&state.next_query_utc?local('Pi 下次採集 ','Next Pi reading ')+date(state.next_query_utc)+' GMT+8':'';
+ let warning;
+ if(s&&!state.device_state_fresh)warning=local('操作前請先按「重新偵測感測器」。','Rescan sensors before changing settings.');
+ else if(s?.archive.metadata_valid===false)warning=local('請重新偵測感測器後再預覽。','Refresh device information before previewing.');
+ else if(s&&s.archive.metadata_valid!==false&&(!sampling?.configured||!sampling.matches_u30))warning=local('Pi 與 U30 的採集間隔尚未同步。','Pi and U30 intervals are not synchronized.');
  notice('sampling-warning',warning);
+
 }
 
 function backupProgress(sync){const en=window.U30I18n?.language()==='en',pct=Math.round(sync.bytes/sync.total*100),two=sync.total>524288,pass=sync.bytes>=524288?2:1;return en?`Backing up and verifying U30 memory: ${pct}%${two?` (pass ${pass}/2; 512 KB per pass)`:``}. Live readings resume when finished.`:`正在備份與核對 U30 記憶體：${pct}%${two?`（第 ${pass}/2 遍；每遍 512 KB）`:``}，即時量測會在完成後恢復。`;}

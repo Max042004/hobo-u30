@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,8 +24,7 @@ from history_tools import HistoryTools, HistoryConflict
 from pi_collection import PiCollection
 from unified_sampling import UnifiedSampling
 from plot_workbench import PlotWorkbench
-from u30_settings import validate_settings, apply_deployment
-from native_control import NativeControl
+from u30_settings import validate_settings, apply_deployment, stop_for_scan
 from u30_data import parse_memory_header, iter_archive
 
 LOG = logging.getLogger("u30")
@@ -37,7 +37,8 @@ class Store(PlotWorkbench, HistoryTools, PiCollection, UnifiedSampling):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "station.sqlite3"
-        with self.connect() as db:
+        # Finish the schema WAL checkpoint before the installer copies or verifies the database.
+        with closing(self.connect()) as db, db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS channels (key TEXT PRIMARY KEY, metadata TEXT NOT NULL);
@@ -82,10 +83,11 @@ class Store(PlotWorkbench, HistoryTools, PiCollection, UnifiedSampling):
                 self.channel(db, channel)
             for channel in data["sensors"]:
                 self.channel(db, channel)
-            self.collect_snapshot(db, data)
+            inserted = self.collect_snapshot(db, data)
             self.observe_snapshot(db, data)
             db.execute("INSERT INTO state VALUES ('snapshot', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                        (json.dumps(data, ensure_ascii=False),))
+        return inserted
 
     def load_snapshot(self):
         with self.connect() as db:
@@ -178,7 +180,7 @@ class Store(PlotWorkbench, HistoryTools, PiCollection, UnifiedSampling):
         return super().history(query)
 
 
-class App(NativeControl):
+class App:
     def __init__(self, data, interval):
         self.store = Store(data)
         setting = self.store.sampling_config()
@@ -195,7 +197,6 @@ class App(NativeControl):
         self.next_query = time.monotonic()
         self.next_query_utc = time.time()
         self.polling_revision = 0
-        self.refresh_requested = False
         self.reader = StationReader()
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -205,11 +206,11 @@ class App(NativeControl):
         self.deployment_requested = None
         self.deployment_previews = {}
         self.deletion_previews = {}
-        self.state = {"usb_connected": False, "error": None, "last_success_utc": None,
+        self.state = {"usb_connected": False, "error": None, "last_success_utc": None, "pi_rows_written": 0,
+                      "refresh": {"pending": False},
                       "snapshot": old, "interval_seconds": self.interval, "query_running": False,
                       "sync": {"running": False, "bytes": 0, "total": 524288}}
         self.state["deployment"] = {"running": False}
-        self.init_native_control()
 
     def status(self):
         with self.lock:
@@ -231,20 +232,30 @@ class App(NativeControl):
                              "updated_utc": setting.get("updated_utc") if setting else None}
         state["server_utc"] = now()
         state["pi_collection"] = self.store.collection_status()
-        state["native_control"] = self.native_status()
         return state
 
-    def request(self, action):
+    def request(self, action, *, stop_serial=None):
         with self.lock:
+            if self.device_busy():
+                return False
             if action == "refresh":
-                self.refresh_requested = True
-            if action == "sync":
-                if self.device_busy():
-                    return False
+                if stop_serial is not None:
+                    snapshot = self.state["snapshot"]
+                    last = self.state["last_success_utc"]
+                    if not self.state["usb_connected"] or not snapshot or not last or time.time() - datetime.fromisoformat(last).timestamp() > 30:
+                        raise HistoryConflict("請先重新偵測感測器")
+                    if stop_serial != snapshot["serial"] or snapshot["status_code"] not in (1, 3, 5):
+                        raise HistoryConflict("裝置已變更，請重新偵測感測器")
+                # A scheduled query may already be in flight when the user requests a scan.
+                ticket = secrets.token_hex(8)
+                self.state["refresh"] = {"pending": True, "id": ticket, "stop_serial": stop_serial}
+            elif action == "sync":
                 self.sync_requested = True
                 self.sync_stop = False
+            else:
+                raise ValueError("Unknown device request")
         self.wake.set()
-        return True
+        return ticket if action == "refresh" else True
 
     def preview_deployment(self, data):
         config = validate_settings(data)
@@ -252,7 +263,7 @@ class App(NativeControl):
             raise ValueError("全站採集只使用一個頻率；請停用 U30 額外平均取樣")
         state = self.status()
         if not state["device_state_fresh"] or not state["snapshot"]:
-            raise HistoryConflict("請先按右上角「重新讀取」取得 U30 最新狀態，再預覽全站設定")
+            raise HistoryConflict("請先重新偵測感測器，再預覽全站設定")
         snapshot = state["snapshot"]
         if snapshot["archive"].get("metadata_valid") is False:
             raise HistoryConflict("U30 記憶體部署資訊尚未確認；即時採集可繼續，暫不允許重新部署")
@@ -286,7 +297,7 @@ class App(NativeControl):
             snapshot = self.state.get("snapshot")
             last = self.state.get("last_success_utc")
             if not self.state["usb_connected"] or not last or time.time()-datetime.fromisoformat(last).timestamp() > 30:
-                raise HistoryConflict("請先按重新讀取，確認 U30 目前狀態後再套用")
+                raise HistoryConflict("請先重新偵測感測器後再套用")
             if snapshot and snapshot["archive"].get("metadata_valid") is False:
                 raise HistoryConflict("U30 記憶體部署資訊尚未確認，請重新取得狀態")
             if plan.get("raw_backup_required") and raw_recovery_confirmed is not True:
@@ -307,7 +318,7 @@ class App(NativeControl):
 
     def device_busy(self):
         # Call with self.lock held.
-        return (self.native_requested or self.deployment_requested or self.sync_requested or self.state["sync"]["running"] or
+        return (self.state["refresh"]["pending"] or self.deployment_requested or self.sync_requested or self.state["sync"]["running"] or
                 self.state["deployment"]["running"])
 
 
@@ -365,18 +376,10 @@ class App(NativeControl):
                 if archive.get("metadata_valid") is not False and type(native) is int and 1 <= native <= 64800 and archive.get("sampling_interval_seconds", 0) == 0:
                     self.activate_sampling(native, data["serial"], archive.get("deployment"))
                     revision = self.polling_revision
-            self.store.save_snapshot(data)
+            inserted = self.store.save_snapshot(data)
             self.store.observe_connection(True)
             with self.lock:
-                self.state.update(usb_connected=True, error=None, last_success_utc=data["observed_utc"], snapshot=data)
-            try:
-                self.observe_native(data)
-            except Exception as exc:
-                # Optional enrollment must never turn a successful measurement
-                # into a USB failure or stop future Pi collection.
-                LOG.exception('Could not schedule native sensor enrollment')
-                with self.lock:
-                    self.native_policy = {**self.native_policy, 'blocked': True, 'error': str(exc)}
+                self.state.update(usb_connected=True, error=None, last_success_utc=data["observed_utc"], snapshot=data, pi_rows_written=inserted)
         except Exception as exc:
             self.reader.invalidate()
             try:
@@ -385,7 +388,7 @@ class App(NativeControl):
                 LOG.exception('Could not save connection observation')
             with self.lock:
                 previous = self.state.get("error")
-                self.state.update(usb_connected=False, error=str(exc))
+                self.state.update(usb_connected=False, error=str(exc), pi_rows_written=0)
             if previous != str(exc):
                 LOG.warning("U30 query: %s", exc)
         finally:
@@ -430,13 +433,8 @@ class App(NativeControl):
             self.sync_requested = False
             deployment = self.deployment_requested
             self.deployment_requested = None
-            native = self.native_requested
-            self.native_requested = None
-            refresh = self.refresh_requested
-            self.refresh_requested = False
-            should_query = bool(refresh or sync or deployment or native or time.monotonic() >= self.next_query)
-            if native:
-                self.state['deployment']['running'] = True
+            refresh = self.state["refresh"] if self.state["refresh"]["pending"] else None
+            should_query = bool(refresh or sync or deployment or time.monotonic() >= self.next_query)
             if deployment:
                 self.state["deployment"]["running"]=True
                 self.state["sync"]["running"]=True
@@ -444,6 +442,17 @@ class App(NativeControl):
                 self.state["sync"]["running"]=True
         if not should_query:
             return False
+        if refresh:
+            # Recheck memory and descriptors even within the metadata cache window.
+            self.reader.invalidate()
+            stop_serial = refresh["stop_serial"]
+            if stop_serial is not None:
+                try:
+                    stop_for_scan(stop_serial)
+                except Exception:
+                    LOG.exception("Could not stop onboard logging for sensor scan")
+                    with self.lock:
+                        refresh["stop_failed"] = True
         if deployment:
             with self.lock:
                 self.state["deployment"] = {"running": True, "phase": "完整備份與設定驗證中"}
@@ -452,7 +461,6 @@ class App(NativeControl):
                 result = apply_deployment(self.store.directory/"backups", deployment["configuration"], deployment["serial"], self.progress,
                                           deployment["channels"], deployment["current_deployment"], deployment.get("raw_recovery_confirmed", False))
                 self.activate_sampling(result["configuration"]["interval"], result["serial"], result["archive"]["deployment"])
-                self.native_success()
                 self.store.import_archive(self.store.directory/"backups"/result["backup"])
                 with self.lock:
                     self.state["deployment"].update(result=result, phase="設定已寫入並核對")
@@ -465,8 +473,7 @@ class App(NativeControl):
                 with self.lock:
                     self.state["deployment"]["running"] = False
                     self.state["sync"]["running"] = False
-        if native:
-            self.execute_native(native)
+
         if sync:
             with self.lock:
                 self.state["sync"] = {"running": True, "bytes": 0, "total": 524288, "error": None}
@@ -485,6 +492,13 @@ class App(NativeControl):
                 with self.lock:
                     self.state["sync"]["running"] = False
         self.poll_once()
+        if refresh:
+            with self.lock:
+                snapshot = self.state["snapshot"]
+                ok = self.state["usb_connected"] and not refresh.get("stop_failed")
+                if stop_serial is not None:
+                    ok = ok and snapshot["serial"] == stop_serial and snapshot["status_code"] == 0
+                refresh.update(pending=False, success=bool(ok))
         return True
 
 
@@ -514,12 +528,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
         try:
-            if path in ("/", "/app.js", "/studio.js", "/i18n.js", "/navigation.js", "/native-control.js", "/password.js", "/software-update.js", "/workspace.css", "/style.css"):
+            if path in ("/", "/app.js", "/studio.js", "/i18n.js", "/navigation.js", "/sensor-scan.js", "/password.js", "/software-update.js", "/workspace.css", "/style.css"):
                 name, mime = {"/": ("index.html", "text/html; charset=utf-8"),
                               "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                               "/studio.js": ("studio.js", "text/javascript; charset=utf-8"),
                               "/navigation.js": ("navigation.js", "text/javascript; charset=utf-8"),
-                              "/native-control.js": ("native-control.js", "text/javascript; charset=utf-8"),
+                              "/sensor-scan.js": ("sensor-scan.js", "text/javascript; charset=utf-8"),
                               "/password.js": ("password.js", "text/javascript; charset=utf-8"),
                               "/software-update.js": ("software-update.js", "text/javascript; charset=utf-8"),
                               "/workspace.css": ("workspace.css", "text/css; charset=utf-8"),
@@ -599,8 +613,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
         except ValueError:
             return self.json({"error": "invalid request length"}, 400)
+        if self.path == "/api/refresh" and not length:
+            return self.queue_scan()
         if self.path in ("/api/network/connect", "/api/network/password", "/api/network/software-update", "/api/data/delete-preview", "/api/data/trash", "/api/data/restore",
-                         "/api/collection/settings", "/api/collection/start", "/api/u30/preview", "/api/u30/apply", "/api/readout", "/api/u30/control",
+                         "/api/collection/settings", "/api/collection/start", "/api/u30/preview", "/api/u30/apply", "/api/readout", "/api/refresh",
                          '/api/studio/query', '/api/studio/export', '/api/studio/import'):
             if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                 return self.json({"error": "JSON body required"}, 400)
@@ -648,11 +664,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json({"error": authorization.get("error", "Pi 設定密碼不正確")}, status if status != 200 else 403)
                 if self.path == '/api/studio/import':
                     return self.json(self.app.store.import_table(data))
-                if self.path == '/api/u30/control':
-                    if data.get('action') != 'policy' and data.get('confirmed') is not True:
-                        raise ValueError('請確認 U30 記錄操作；恢復時會先備份再重新部署')
-                    return self.json(self.app.queue_native(data.get('action'), data.get('serial'), data.get('enabled'),
-                                                          data.get('expected_deployment'), data.get('expected_channels')), 202)
+                if self.path == "/api/refresh":
+                    if data.get("confirmed") is not True or not data.get("serial"):
+                        raise ValueError("請確認停止機身記錄並重新偵測")
+                    return self.queue_scan(data["serial"])
                 if self.path == "/api/data/trash":
                     if data.get("confirmed") is not True:
                         raise ValueError("請先確認刪除範圍與筆數")
@@ -691,10 +706,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "資料操作失敗，未完成的交易已回復，請稍後再試"}, 500)
         if length > 0:
             return self.json({"error": "request body is not supported"}, 400)
-        if self.path not in ("/api/refresh", "/api/sync"):
+        if self.path != "/api/sync":
             return self.json({"error": "not found"}, 404)
-        action = "sync" if self.path.endswith("sync") else "refresh"
-        accepted = self.app.request(action)
+        accepted = self.app.request("sync")
+        return self.json({"accepted": accepted}, 202 if accepted else 409)
+
+    def queue_scan(self, stop_serial=None):
+        ticket = self.app.request("refresh", stop_serial=stop_serial)
+        if not ticket:
+            return self.json({"error": "裝置已有工作執行中"}, 409)
+        return self.json({"accepted": True, "id": ticket}, 202)
         return self.json({"accepted": accepted}, 202 if accepted else 409)
 
     def export(self, query):

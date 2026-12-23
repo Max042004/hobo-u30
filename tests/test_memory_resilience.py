@@ -69,6 +69,29 @@ def test_fresh_samples_survive_header_failure_and_recovery_without_old_deploymen
         assert events[0]['error']
     assert not any(call.args[0] in (0x42,0x44,0x46,0x4C) for call in client._oser.call_args_list)
 
+@pytest.mark.parametrize('failure', ['header', 'pointer'])
+def test_manual_refresh_rechecks_memory_before_cache_expiry(tmp_path, failure):
+    app = App(tmp_path, 2)
+    client = client_for_readings()
+    valid = (HEADER, deepcopy(INFO))
+    headers = [TimeoutError('header timeout') if failure == 'header' else valid, valid]
+    pointer = {'data_end': INFO['data_start'], 'data_end_bit': 0}
+    pointers = [TimeoutError('pointer timeout'), pointer] if failure == 'pointer' else [pointer]
+    with patch('station.session', side_effect=lambda: nullcontext(client)), patch('station.time.sleep'), \
+         patch('station.read_header', side_effect=headers) as read_header, patch('station.read_data_pointer', side_effect=pointers):
+        app.poll_once()
+        assert app.status()['snapshot']['archive']['pointer_valid'] is False
+        assert app.status()['pi_rows_written'] == 1
+        app.poll_once()
+        assert read_header.call_count == 1  # Scheduled samples reuse metadata.
+        app.request('refresh')
+        assert app.run_device_cycle()
+        state = app.status()
+        assert state['usb_connected'] and state['snapshot']['archive']['memory_health'] == 'healthy'
+        assert read_header.call_count == 2
+        assert not any(call.args[0] in (0x42, 0x44, 0x46, 0x4C) for call in client._oser.call_args_list)
+
+
 def test_optional_memory_timeout_is_bounded_and_restored_on_usb_failure():
     client=client_for_readings()
     def fail(_):
